@@ -6,19 +6,22 @@
 // @namespace    https://greasyfork.org/en/users/982721-daringcalf
 // @match        https://www.wanikani.com/*
 // @match        https://preview.wanikani.com/*
-// @require      https://greasyfork.org/scripts/430565-wanikani-item-info-injector/code/WaniKani%20Item%20Info%20Injector.user.js?version=1951553
+// @require      https://greasyfork.org/scripts/430565-wanikani-item-info-injector/code/WaniKani%20Item%20Info%20Injector.user.js?version=1998548
 // @copyright    2021+, Paul Connolly
 // @copyright    2024-2025, Brian Shenk, Inserio
 // @license      MIT; http://opensource.org/licenses/MIT
 // @run-at       document-body
-// @grant        none
+// @grant        GM.xmlHttpRequest
+// @grant        unsafeWindow
+// @connect      immersionkit.s3.bhs.io.cloud.ovh.net
 // ==/UserScript==
 
 // noinspection CssUnusedSymbol,CssInvalidPropertyValue,CssUnresolvedCustomProperty,JSUnusedGlobalSymbols,JSNonASCIINames
-/* global wkItemInfo */
+/* global GM, unsafeWindow */
 (() => {
   'use strict';
-  const { wkof } = window,
+  const pageWindow = typeof unsafeWindow === 'undefined' ? window : unsafeWindow,
+    { wkof, wkItemInfo } = pageWindow,
     script = {
       id: 'media-context-sentences',
       name: 'Media Context Sentences',
@@ -252,7 +255,7 @@
           },
         },
         baseContentUrl:
-          'https://us-southeast-1.linodeobjects.com/immersionkit/media/',
+          'https://immersionkit.s3.bhs.io.cloud.ovh.net/media/',
         // Cached to aid in determining whether retries should be done
         currentSearchUrl: null,
         cache: {
@@ -732,7 +735,7 @@
                     min: 0,
                     default: state.settings.general.dataFetching.prefetchCount,
                     hover_tip:
-                      'Prefetch images and audio for the first N sentences in your selected sort order, after filtering. Defaults to 5. Set to 0 to disable media prefetching; remaining media loads on demand.',
+                      'Prefetch images and audio for the first N sentences in your selected sort order, after filtering. Defaults to 5. Requires userscript-manager permission to access the media host. Set to 0 to disable media prefetching; remaining media loads on demand.',
                     on_change: onFetchOptionChanged,
                     path: '@general.dataFetching.prefetchCount',
                   },
@@ -1173,7 +1176,7 @@
         error,
       );
     }
-    window.mediaContextSentences = state;
+    pageWindow.mediaContextSentences = state;
     setWaniKaniItemInfoListener();
     installActiveItemPrefetcher();
     if (wkof) {
@@ -1881,6 +1884,30 @@
     return new Set(ids);
   }
 
+  async function downloadMediaBlob(remoteUrl) {
+    if (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function') {
+      const response = await GM.xmlHttpRequest({
+        method: 'GET',
+        url: remoteUrl,
+        responseType: 'blob',
+        anonymous: true,
+        timeout: 30000,
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      return response.response;
+    }
+    const response = await fetch(remoteUrl, {
+      mode: 'cors',
+      credentials: 'omit',
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    return response.blob();
+  }
+
   async function getMediaBlobUrl(remoteUrl) {
     if (!remoteUrl) {
       return remoteUrl;
@@ -1904,14 +1931,7 @@
       }
       if (!blob) {
         try {
-          const response = await fetch(remoteUrl, {
-            mode: 'cors',
-            credentials: 'omit',
-          });
-          if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`);
-          }
-          blob = await response.blob();
+          blob = await downloadMediaBlob(remoteUrl);
         } catch (error) {
           console.warn(
             `${script.name}: Using native media loading`,

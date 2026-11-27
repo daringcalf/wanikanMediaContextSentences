@@ -81,7 +81,7 @@ class Element {
   getBoundingClientRect() { return { top: 0 }; }
 }
 
-function harness({ fetch = async () => { throw new Error('Unexpected network request'); }, files = {}, wkof = true } = {}) {
+function harness({ fetch = async () => { throw new Error('Unexpected network request'); }, files = {}, wkof = true, xmlHttpRequest, sandboxed = false } = {}) {
   const timers = new Map(), saves = [], deleted = [], warnings = [], observers = [], mutations = [];
   const windowEvents = {}, documentEvents = {};
   const body = new Element('body');
@@ -111,8 +111,10 @@ function harness({ fetch = async () => { throw new Error('Unexpected network req
   };
   const window = {
     wkof: wkof ? framework : undefined, structuredClone,
+    wkItemInfo: { forType: () => ({ under: () => ({ notify: () => ({ renew() {}, remove() {} }) }) }) },
     addEventListener: (name, fn) => { windowEvents[name] = fn; },
   };
+  const scriptWindow = sandboxed ? { ...window, wkof: undefined, wkItemInfo: undefined } : window;
   let timerId = 0, objectId = 0;
   const revoked = [];
   class BrowserURL extends URL {
@@ -120,8 +122,9 @@ function harness({ fetch = async () => { throw new Error('Unexpected network req
     static revokeObjectURL(url) { revoked.push(url); }
   }
   const context = vm.createContext({
-    window, document, URL: BrowserURL, Blob,
-    wkItemInfo: { forType: () => ({ under: () => ({ notify: () => ({ renew() {}, remove() {} }) }) }) },
+    window: scriptWindow, document, URL: BrowserURL, Blob,
+    unsafeWindow: sandboxed ? window : undefined,
+    GM: xmlHttpRequest ? { xmlHttpRequest } : undefined,
     console: { warn: (...args) => warnings.push(args), error: (...args) => warnings.push(args), log() {}, debug() {} },
     fetch,
     setTimeout: (fn, ms) => { timers.set(++timerId, { fn, ms }); return timerId; },
@@ -156,7 +159,7 @@ function harness({ fetch = async () => { throw new Error('Unexpected network req
     /Promise\.resolve\(\)\s*\.then\(init\)/,
     `window.testAPI = { ${exports.join(',')} }; Promise.resolve()`,
   ), context);
-  const api = window.testAPI;
+  const api = scriptWindow.testAPI;
   const media = new Map();
   const mediaPutLimits = [];
   api.ikMediaCacheDB.get = async (url) => media.get(url);
@@ -172,7 +175,7 @@ function harness({ fetch = async () => { throw new Error('Unexpected network req
   api.state.elements.base = body;
   api.state.elements.sentences = new Element();
   body.append(api.state.elements.sentences);
-  return { ...api, timers, saves, deleted, warnings, framework, files, media, mediaPutLimits, observers, mutations, windowEvents, documentEvents, document, revoked };
+  return { ...api, timers, saves, deleted, warnings, framework, files, media, mediaPutLimits, observers, mutations, windowEvents, documentEvents, document, revoked, pageWindow: window };
 }
 
 function example(id, sentence = '猫です') {
@@ -500,6 +503,52 @@ test('media is deduplicated, persisted as Blobs, and reused from memory and disk
   assert.match(await h.getMediaBlobUrl('https://media/a.mp3'), /^blob:/);
   assert.equal(calls, 1);
   assert.deepEqual(h.mediaPutLimits, [500 * 1024 * 1024]);
+});
+
+test('privileged prefetch caches media before playback without a CORS fetch', async () => {
+  const requests = [];
+  const h = harness({
+    xmlHttpRequest: async (request) => {
+      requests.push(request);
+      return { status: 200, response: new Blob(['media']) };
+    },
+  });
+  h.setCachedData('v2:猫', { data: data() });
+
+  await Promise.all([h.prefetchItem('猫', 'vocabulary'), h.prefetchItem('猫', 'vocabulary')]);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.map(({ url }) => url.split('/').at(-1)).sort(), ['one.jpg', 'one.mp3']);
+  assert.ok(requests.every(({ responseType, anonymous }) => responseType === 'blob' && anonymous));
+  assert.equal(h.media.size, 2);
+  assert.ok([...h.media.values()].every(({ blob }) => blob instanceof Blob));
+  assert.equal(h.warnings.length, 0);
+
+  await h.renderSentences();
+  await tick();
+  const button = h.state.elements.sentences.children[0].children[1].children[0].children[0];
+  await button.click();
+  assert.match(h.state.elements.audio[button.id].audio.src, /^blob:/);
+  assert.equal(requests.length, 2);
+
+  h.mediaObjectUrls.clear();
+  assert.match(await h.getMediaBlobUrl(requests[0].url), /^blob:/);
+  assert.equal(requests.length, 2);
+});
+
+test('privileged media HTTP and network failures are reported without caching failed responses', async () => {
+  for (const xmlHttpRequest of [
+    async () => ({ status: 404, response: new Blob(['missing']) }),
+    async () => { throw new Error('Request timed out'); },
+  ]) {
+    const h = harness({ xmlHttpRequest });
+    const url = 'https://immersionkit.s3.bhs.io.cloud.ovh.net/media/missing.mp3';
+
+    assert.equal(await h.getMediaBlobUrl(url), url);
+    assert.equal(h.media.size, 0);
+    assert.equal(h.mediaObjectUrls.size, 0);
+    assert.equal(h.warnings.length, 1);
+    assert.match(String(h.warnings[0][2]), /HTTP 404|Request timed out/);
+  }
 });
 
 test('media cache size setting trims existing disk data and zero disables disk writes', async () => {
@@ -872,6 +921,21 @@ test('unlimited results render in batches of 20 and remain accessible', async ()
   assert.equal(container.children.length, 45);
 });
 
+test('prepared examples use the current Immersion Kit media host', () => {
+  const h = harness();
+  const prepared = h.prepareExample(example('one'), '猫');
+
+  assert.ok(prepared);
+  assert.equal(
+    prepared.image_url,
+    `https://immersionkit.s3.bhs.io.cloud.ovh.net/media/${prepared.category}/${prepared.title}/media/one.jpg`,
+  );
+  assert.equal(
+    prepared.sound_url,
+    `https://immersionkit.s3.bhs.io.cloud.ovh.net/media/${prepared.category}/${prepared.title}/media/one.mp3`,
+  );
+});
+
 test('exact search, exact match, source selection, and Furigana remain client-side', () => {
   const h = harness();
   h.state.settings.filters.exactSearch = true;
@@ -1205,6 +1269,23 @@ test('initialization does not wait for deck metadata, even on an indefinitely st
   await h.windowEvents.beforeunload();
   h.document.visibilityState = 'hidden';
   h.documentEvents.visibilitychange();
+});
+
+test('userscript sandbox preserves access to the page framework, injector, and public state', async () => {
+  const h = harness({ sandboxed: true, fetch: async () => response(data([])) });
+  assert.equal(h.state.userLevel, 10);
+  h.framework.on_pageload = () => {};
+  h.framework.settings = { 'media-context-sentences': {} };
+  h.framework.Settings = {
+    load: async (_id, settings) => settings,
+    save: async () => {},
+  };
+  h.framework.Apiv2 = { get_endpoint: async () => ({ data: [] }) };
+  h.framework.ItemData = { get_items: async () => [] };
+
+  await h.init();
+  assert.ok(h.state.wkItemInfo.handlers.vocabulary);
+  assert.equal(h.pageWindow.mediaContextSentences, h.state);
 });
 
 test('settings menu installation is deferred and coalesced across page-load events', async () => {
