@@ -21,13 +21,14 @@
 (() => {
   'use strict';
   const pageWindow = typeof unsafeWindow === 'undefined' ? window : unsafeWindow,
-    { wkof, wkItemInfo } = pageWindow,
+    { wkItemInfo } = pageWindow,
     script = {
       id: 'media-context-sentences',
       name: 'Media Context Sentences',
       secondarySortingKeyName: 'secondary',
       version: '2026-10-19',
     };
+  let wkof = pageWindow.wkof ?? window.wkof;
   script.styleSheetName = `${script.id}-style`;
   script.regex = {
     anyUrl: new RegExp(), // default "empty" regex. Equivalent to `/(?:)/`
@@ -1130,6 +1131,12 @@
   // END SCRIPT
 
   async function init() {
+    // Tampermonkey can start this script before the separately installed framework.
+    wkof ??= pageWindow.wkof ?? window.wkof;
+    for (let attempt = 0; !wkof && attempt < 10; attempt++) {
+      await sleep(200);
+      wkof = pageWindow.wkof ?? window.wkof;
+    }
     updateKeyMapForTitles();
     await restoreCachedImmersionKitData();
     addMissingEntriesToContent();
@@ -1162,7 +1169,7 @@
       scheduleMenuInstall();
     } else {
       console.warn(
-        `${script.name}: You are not using Wanikani Open Framework which this script utilizes to provide the settings dialog for the script. You can still use ${script.name} normally though`,
+        `${script.name}: WaniKani Open Framework was not available at startup. Sentences still work, but for settings, enable the framework and make sure it runs first.`,
       );
       await Promise.all([addStyle(), updateDesiredShows()]);
     }

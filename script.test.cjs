@@ -146,6 +146,7 @@ function harness({ fetch = async () => { throw new Error('Unexpected network req
     'setCachedData', 'saveCachedImmersionKitData', 'restoreCachedImmersionKitData',
     'fetchImmersionKitDecksIndex', 'fetchImmersionKitData', 'getDifficultySentenceIds',
     'getMediaBlobUrl', 'renderSentences', 'prefetchItem', 'installActiveItemPrefetcher',
+    'onExamplesVisible',
     'startBackgroundPrewarmer', 'onFlushCachedDataClicked', 'migrateSettingsVersion',
     'onAppearanceOptionChanged', 'onPlaybackOptionChanged', 'onFetchOptionChanged',
     'onAdvancedOptionChanged', 'onSettingsSaved', 'onSettingsClosed', 'loadSettings',
@@ -1260,7 +1261,15 @@ test('script remains usable without WKOF', async () => {
 test('initialization does not wait for deck metadata, even on an indefinitely stalled connection', async () => {
   const pending = deferred();
   const h = harness({ wkof: false, fetch: () => pending.promise });
-  await h.init();
+  const initialized = h.init();
+  for (let i = 0; h.timers.size && i < 25; i++) {
+    const [id, { fn }] = h.timers.entries().next().value;
+    h.timers.delete(id);
+    fn();
+    await tick();
+  }
+  await initialized;
+  assert.match(h.warnings[0][0], /Open Framework was not available/);
   assert.ok(h.windowEvents.willShowNextQuestion);
   assert.ok(h.windowEvents.beforeunload);
   assert.ok(h.documentEvents.visibilitychange);
@@ -1271,21 +1280,36 @@ test('initialization does not wait for deck metadata, even on an indefinitely st
   h.documentEvents.visibilitychange();
 });
 
-test('userscript sandbox preserves access to the page framework, injector, and public state', async () => {
-  const h = harness({ sandboxed: true, fetch: async () => response(data([])) });
-  assert.equal(h.state.userLevel, 10);
+test('a late page framework still enables the settings gear in the userscript sandbox', async () => {
+  const h = harness({ wkof: false, sandboxed: true, fetch: async () => response(data([])) });
+  let dialogOpened = false;
   h.framework.on_pageload = () => {};
-  h.framework.settings = { 'media-context-sentences': {} };
-  h.framework.Settings = {
-    load: async (_id, settings) => settings,
-    save: async () => {},
+  h.framework.Settings = class {
+    static async load(_id, settings) { return settings; }
+    open() { dialogOpened = true; }
   };
-  h.framework.Apiv2 = { get_endpoint: async () => ({ data: [] }) };
   h.framework.ItemData = { get_items: async () => [] };
 
-  await h.init();
+  const initialized = h.init();
+  const [id, { fn }] = h.timers.entries().next().value;
+  h.pageWindow.wkof = h.framework;
+  h.timers.delete(id);
+  fn();
+  await initialized;
+
+  assert.equal(h.state.userLevel, 10);
   assert.ok(h.state.wkItemInfo.handlers.vocabulary);
   assert.equal(h.pageWindow.mediaContextSentences, h.state);
+  let header;
+  await h.onExamplesVisible({
+    characters: '猫',
+    type: 'vocabulary',
+    injector: { appendSubsection: (elements) => { header = elements; } },
+  });
+  const gear = header.find((element) => element.classList.contains('media-context-sentences-settings-btn'));
+  assert.ok(gear);
+  gear.onclick({ stopPropagation() {} });
+  assert.ok(dialogOpened);
 });
 
 test('settings menu installation is deferred and coalesced across page-load events', async () => {
