@@ -41,6 +41,7 @@ class Element {
   get textContent() { return this.text || ''; }
   get isConnected() { return this.connected || this.parent?.isConnected || false; }
   get childElementCount() { return this.children.length; }
+  contains(element) { return this === element || this.children.some((child) => child.contains(element)); }
   append(...children) {
     for (const child of children) {
       if (child.tagName === 'fragment') this.append(...child.children);
@@ -146,7 +147,7 @@ function harness({ fetch = async () => { throw new Error('Unexpected network req
     'setCachedData', 'saveCachedImmersionKitData', 'restoreCachedImmersionKitData',
     'fetchImmersionKitDecksIndex', 'fetchImmersionKitData', 'getDifficultySentenceIds',
     'getMediaBlobUrl', 'renderSentences', 'prefetchItem', 'installActiveItemPrefetcher',
-    'onExamplesVisible',
+    'onExamplesVisible', 'updateReviewContextSentences',
     'startBackgroundPrewarmer', 'onFlushCachedDataClicked', 'migrateSettingsVersion',
     'onAppearanceOptionChanged', 'onPlaybackOptionChanged', 'onFetchOptionChanged',
     'onAdvancedOptionChanged', 'onSettingsSaved', 'onSettingsClosed', 'loadSettings',
@@ -187,6 +188,100 @@ function example(id, sentence = '猫です') {
   };
 }
 const data = (examples = [example('one')]) => ({ examples, deck_count: {} });
+
+function reviewFixture(h, type = 'Vocabulary') {
+  const info = new Element(), section = new Element('wk-collapsible-section');
+  const queueElement = new Element();
+  const subject = { id: 5614, type, characters: '猫' };
+  const quizQueue = { currentItem: subject, activeQueue: [] };
+  info.dataset.itemId = String(subject.id);
+  info.dataset.questionType = 'reading';
+  info.querySelector = () => section;
+  info.append(section);
+  h.document.body.append(info);
+  h.document.querySelector = (selector) => ({
+    '.item-info[data-item-id]': info,
+    '[data-controller~="quiz-queue"]': queueElement,
+  })[selector] ?? null;
+  h.document.getElementById = (id) => section.children.find((child) => child.id === id) ?? null;
+  h.pageWindow.Stimulus = {
+    getControllerForElementAndIdentifier: () => ({ quizQueue }),
+  };
+  h.state.settings.general.dataFetching.prefetchCount = 0;
+  h.setCachedData('v2:猫', { data: data() });
+  return { info, section, subject, quizQueue };
+}
+
+for (const type of ['Vocabulary', 'KanaVocabulary']) {
+  test(`completed ${type} reading reviews render when the injector cannot resolve the subject`, async () => {
+    const h = harness();
+    const { section, subject, quizQueue } = reviewFixture(h, type);
+    h.updateReviewContextSentences();
+    await tick();
+
+    assert.equal(h.state.wkItemInfo.item.id, subject.id);
+    assert.ok(section.contains(h.state.elements.base));
+    assert.equal(h.state.elements.sentences.children.length, 1);
+    assert.equal(h.state.elements.sentences.children[0].className, 'example');
+    const base = h.state.elements.base;
+    h.updateReviewContextSentences();
+    await tick();
+    assert.equal(section.children.length, 1);
+    assert.strictEqual(h.state.elements.base, base);
+    assert.deepEqual(quizQueue.activeQueue, []);
+    assert.equal(h.warnings.length, 0);
+  });
+}
+
+test('review fallback waits for item info matching the displayed subject', async () => {
+  const h = harness();
+  const { info, section } = reviewFixture(h);
+  info.dataset.itemId = '7091';
+  h.updateReviewContextSentences();
+  await tick();
+  assert.equal(section.children.length, 0);
+  info.dataset.itemId = '5614';
+  h.updateReviewContextSentences();
+  await tick();
+  assert.ok(section.contains(h.state.elements.base));
+});
+
+test('normal injector rendering replaces the review fallback without duplicate sections', async () => {
+  const h = harness();
+  const { section, subject } = reviewFixture(h);
+  h.updateReviewContextSentences();
+  await tick();
+  const fallback = section.children[0];
+  await h.onExamplesVisible({
+    ...subject, type: 'vocabulary',
+    injector: { appendSubsection: (_header, base) => section.append(base) },
+  });
+  assert.equal(fallback.isConnected, false);
+  assert.equal(section.children.length, 1);
+  const base = h.state.elements.base;
+  h.updateReviewContextSentences();
+  await tick();
+  assert.equal(section.children.length, 1);
+  assert.strictEqual(h.state.elements.base, base);
+});
+
+test('review fallback respects kanji settings and never injects radicals', async () => {
+  const h = harness();
+  const { section, subject } = reviewFixture(h, 'Kanji');
+  h.updateReviewContextSentences();
+  assert.equal(section.children.length, 0);
+  await h.onAppearanceOptionChanged('showOnKanji', true);
+  await tick();
+  assert.ok(section.contains(h.state.elements.base));
+  await h.onAppearanceOptionChanged('showOnKanji', false);
+  assert.equal(section.children.length, 0);
+  h.updateReviewContextSentences();
+  assert.equal(section.children.length, 0);
+  subject.type = 'Radical';
+  await h.onAppearanceOptionChanged('showOnKanji', true);
+  await tick();
+  assert.equal(section.children.length, 0);
+});
 
 for (const [primarySorting, expectedSort] of [
   ['shortness', '&sort=shortness'],

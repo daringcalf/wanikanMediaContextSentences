@@ -1185,6 +1185,8 @@
     }
     pageWindow.mediaContextSentences = state;
     setWaniKaniItemInfoListener();
+    const reviewObserver = new MutationObserver(updateReviewContextSentences);
+    reviewObserver.observe(document.body, { childList: true, subtree: true });
     installActiveItemPrefetcher();
     if (wkof) {
       void startBackgroundPrewarmer().catch((error) =>
@@ -1224,9 +1226,47 @@
       state.wkItemInfo.handlers.kanji?.remove();
       state.wkItemInfo.handlers.kanji = null;
     }
+    updateReviewContextSentences();
   }
 
-  async function addContextSentences(itemType) {
+  function updateReviewContextSentences() {
+    const info = document.querySelector('.item-info[data-item-id]');
+    const contextSection = info?.querySelector(
+      'wk-collapsible-section[data-name="context"], wk-collapsible-section[data-name="amalgamations"]',
+    );
+    const queueElement = document.querySelector('[data-controller~="quiz-queue"]');
+    if (!contextSection || !queueElement) {
+      return;
+    }
+    // The injector cannot find completed subjects from later review batches:
+    // they are absent from both its initial JSON and the remaining active queue.
+    const subject = pageWindow.Stimulus?.getControllerForElementAndIdentifier(
+      queueElement,
+      'quiz-queue',
+    )?.quizQueue?.currentItem;
+    if (!subject || String(subject.id) !== info.dataset.itemId) {
+      return;
+    }
+    const type = subject.type[0].toLowerCase() + subject.type.slice(1);
+    if (
+      !['vocabulary', 'kanaVocabulary'].includes(type) &&
+      !(type === 'kanji' && state.settings.general.appearance.showOnKanji)
+    ) {
+      document.getElementById(`${script.id}-fallback`)?.remove();
+      return;
+    }
+    if (contextSection.contains(state.elements.base)) {
+      return;
+    }
+    void onExamplesVisible(
+      { id: subject.id, characters: subject.characters, type },
+      contextSection,
+    ).catch((error) =>
+      console.warn(`${script.name}: Review sentence fallback failed`, error),
+    );
+  }
+
+  async function addContextSentences(itemType, contextSection) {
     state.elements.base = Object.assign(document.createElement('div'), {
       id: `${script.id}-container`,
     });
@@ -1253,7 +1293,18 @@
 
     state.elements.base.append(state.elements.sentences);
 
-    if (state.wkItemInfo.item.injector) {
+    if (contextSection) {
+      const subsection = Object.assign(document.createElement('section'), {
+        id: `${script.id}-fallback`,
+        className: 'subject-subsection subject-subsection--stacked',
+      });
+      const heading = Object.assign(document.createElement('h3'), {
+        className: 'subject-subsection__subtitle',
+      });
+      heading.append(...header);
+      subsection.append(heading, state.elements.base);
+      contextSection.append(subsection);
+    } else if (state.wkItemInfo.item.injector) {
       state.wkItemInfo.item.injector.appendSubsection(
         header,
         state.elements.base,
@@ -2192,13 +2243,14 @@
     }
   }
 
-  async function onExamplesVisible(item) {
+  async function onExamplesVisible(item, contextSection) {
+    document.getElementById(`${script.id}-fallback`)?.remove();
     state.wkItemInfo.item = item; // current vocab item
     state.immersionKit.currentSearchUrl = getNewImmersionKitUrl(
       item.characters,
     );
     try {
-      await addContextSentences(item.type);
+      await addContextSentences(item.type, contextSection);
     } catch (e) {
       throw Error(`Error while adding ${script.name} section: ${e.message}`, {
         cause: e,
