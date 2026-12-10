@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WaniKani Media Context Sentences
 // @description  Formerly named "Wanikani Anime Sentences 2". Adds example sentences from anime, dramas, games, literature, and news for vocabulary from https://www.immersionkit.com.
-// @version      2026-10-19
+// @version      2026-12-10
 // @author       Daring Cλlf
 // @namespace    https://greasyfork.org/en/users/982721-daringcalf
 // @match        https://www.wanikani.com/*
@@ -26,7 +26,7 @@
       id: 'media-context-sentences',
       name: 'Media Context Sentences',
       secondarySortingKeyName: 'secondary',
-      version: '2026-10-19',
+      version: '2026-12-10',
     };
   let wkof = pageWindow.wkof ?? window.wkof;
   script.styleSheetName = `${script.id}-style`;
