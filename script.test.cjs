@@ -6,6 +6,14 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, 'script.js'), 'utf8');
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+async function runTimer(h, ms) {
+  const timer = [...h.timers].find(([, value]) => value.ms === ms);
+  assert.ok(timer, `Expected ${ms}ms timer`);
+  h.timers.delete(timer[0]);
+  timer[1].fn();
+  await tick();
+}
+
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
@@ -154,7 +162,6 @@ function harness({ fetch = async () => { throw new Error('Unexpected network req
     'updateDesiredShows', 'prepareExample', 'Furigana',
     'updateKeyMapForTitles', 'addMissingEntriesToContent', 'sortSentences',
     'movePreferredSourceInOrder', 'renderPreferredSourcesSettings',
-    'getMediaCacheTrimPlan',
     'scheduleMenuInstall',
   ];
   vm.runInContext(source.replace(
@@ -681,43 +688,6 @@ test('media cache size setting trims existing disk data and zero disables disk w
   assert.deepEqual(trimLimits, [250 * 1024 * 1024, 0]);
 });
 
-test('media cache trim plan evicts least-recently-used items to remain within the byte limit', () => {
-  const h = harness();
-  const records = [
-    { url: 'old', blob: { size: 6 }, timestamp: 1 },
-    { url: 'newer', blob: { size: 4 }, timestamp: 2 },
-  ];
-  const plan = h.getMediaCacheTrimPlan(records, 10, {
-    url: 'incoming',
-    blob: { size: 5 },
-    timestamp: 3,
-  });
-
-  assert.deepEqual(Array.from(plan.evictedUrls), ['old']);
-  assert.equal(plan.shouldStore, true);
-  assert.deepEqual(
-    Array.from(h.getMediaCacheTrimPlan(records, 3).evictedUrls),
-    ['old', 'newer'],
-  );
-  assert.equal(
-    h.getMediaCacheTrimPlan(records, 3, {
-      url: 'too-large',
-      blob: { size: 4 },
-      timestamp: 3,
-    }).shouldStore,
-    false,
-  );
-  assert.equal(
-    h.getMediaCacheTrimPlan([], 0, {
-      url: 'zero-limit',
-      blob: { size: 0 },
-      timestamp: 3,
-    }).shouldStore,
-    false,
-  );
-  assert.deepEqual(records.map(({ url }) => url), ['old', 'newer']);
-});
-
 test('media object URLs use a 100-entry LRU and revoke evicted URLs', async () => {
   const h = harness({ fetch: async () => response({}) });
   const urls = [];
@@ -1051,6 +1021,33 @@ test('prepared examples use the current Immersion Kit media host', () => {
   );
 });
 
+test('prefetch migrates cached Linode media URLs without changing other explicit URLs', async () => {
+  const requests = [];
+  const h = harness({
+    fetch: async (url) => {
+      requests.push(url);
+      return response({});
+    },
+  });
+  const legacyBase = 'https://us-southeast-1.linodeobjects.com/immersionkit/media/';
+  const currentBase = 'https://immersionkit.s3.bhs.io.cloud.ovh.net/media/';
+  const imagePath = 'anime/Fairy%20Tail/media/still.jpg';
+  const soundPath = 'anime/Fairy%20Tail/media/clip.mp3';
+  const legacy = {
+    ...example('legacy'),
+    image_url: legacyBase + imagePath,
+    sound_url: legacyBase + soundPath,
+  };
+  const otherUrl = 'https://example.test/other.mp3';
+  const other = { ...example('other'), image: '', sound_url: otherUrl };
+  h.setCachedData('v2:猫', { data: data([legacy, other]) });
+
+  await h.prefetchItem('猫', 'vocabulary');
+
+  assert.deepEqual(requests.sort(), [currentBase + imagePath, currentBase + soundPath, otherUrl].sort());
+  assert.equal(h.state.immersionKit.cache.urls['v2:猫'].data.examples[0].sound_url, legacy.sound_url);
+});
+
 test('exact search, exact match, source selection, and Furigana remain client-side', () => {
   const h = harness();
   h.state.settings.filters.exactSearch = true;
@@ -1100,8 +1097,7 @@ test('active event prefetches images and audio for the first five sorted sentenc
   h.state.settings.sorting.primary = 'longness';
   h.installActiveItemPrefetcher();
   h.windowEvents.willShowNextQuestion({ detail: { subject: { type: 'Vocabulary', characters: '猫' } } });
-  await tick();
-  await tick();
+  await runTimer(h, 250);
   assert.equal(urls.length, 11);
   assert.deepEqual(urls.slice(1).map((url) => url.split('/').at(-1)), [
     '7.jpg', '7.mp3', '6.jpg', '6.mp3', '5.jpg', '5.mp3',
@@ -1112,6 +1108,40 @@ test('active event prefetches images and audio for the first five sorted sentenc
   h.windowEvents.willShowNextQuestion({ detail: { subject: { type: 'Vocabulary', characters: '猫' } } });
   await tick();
   assert.equal(urls.length, 11);
+});
+
+test('rapid review transitions defer prefetch and skip media for obsolete questions', async () => {
+  const lookups = [], media = [], pending = deferred();
+  const h = harness({
+    fetch: async (url) => {
+      const keyword = new URL(url).searchParams.get('q');
+      if (keyword) {
+        lookups.push(keyword);
+        return keyword === '犬' ? pending.promise : response(data([example('current')]));
+      }
+      media.push(url.split('/').at(-1));
+      return response({});
+    },
+  });
+  h.installActiveItemPrefetcher();
+  const show = (characters) => h.windowEvents.willShowNextQuestion({
+    detail: { subject: { type: 'Vocabulary', characters } },
+  });
+
+  show('猫');
+  show('犬');
+  await tick();
+  assert.deepEqual(lookups, []);
+  await runTimer(h, 250);
+  assert.deepEqual(lookups, ['犬']);
+
+  show('鳥');
+  pending.resolve(response(data([example('obsolete')])));
+  await tick();
+  assert.deepEqual(media, []);
+  await runTimer(h, 250);
+  assert.deepEqual(lookups, ['犬', '鳥']);
+  assert.deepEqual(media.sort(), ['current.jpg', 'current.mp3']);
 });
 
 test('prefetch and rendering share source priorities, secondary position sorting, and filters', async () => {
@@ -1245,16 +1275,14 @@ test('active event prefetch respects showOnKanji while preserving vocabulary pre
   h.windowEvents.willShowNextQuestion({
     detail: { subject: { type: 'Vocabulary', characters: '猫' } },
   });
-  await tick();
-  await tick();
+  await runTimer(h, 250);
   assert.equal(urls.length, 1);
 
   h.state.settings.general.appearance.showOnKanji = true;
   h.windowEvents.willShowNextQuestion({
     detail: { subject: { type: 'Kanji', characters: '犬' } },
   });
-  await tick();
-  await tick();
+  await runTimer(h, 250);
   assert.equal(urls.length, 2);
 });
 
@@ -1277,8 +1305,7 @@ test('kanji event and header prefetch pass their item type to v1 fallback', asyn
   eventHarness.h.windowEvents.willShowNextQuestion({
     detail: { subject: { type: 'Kanji', characters: '猫' } },
   });
-  await tick();
-  await tick();
+  await runTimer(eventHarness.h, 250);
   assert.equal(eventHarness.urls.length, 2);
 
   const headerHarness = makeHarness();
@@ -1293,8 +1320,7 @@ test('kanji event and header prefetch pass their item type to v1 fallback', asyn
   headerHarness.h.document.querySelector = () => header;
   headerHarness.h.installActiveItemPrefetcher();
   headerHarness.h.mutations[0].callback();
-  await tick();
-  await tick();
+  await runTimer(headerHarness.h, 250);
   assert.equal(headerHarness.urls.length, 2);
 });
 
@@ -1324,8 +1350,7 @@ test('character header prefetch respects showOnKanji', async () => {
   h.state.settings.general.appearance.showOnKanji = true;
   h.documentEvents['turbo:load']();
   h.mutations.at(-1).callback();
-  await tick();
-  await tick();
+  await runTimer(h, 250);
   assert.equal(urls.length, 1);
 });
 
@@ -1346,20 +1371,13 @@ test('background crawler selects current level, lessons and Apprentice/Guru voca
   const lookup = h.fetchImmersionKitData('active');
   const crawl = h.startBackgroundPrewarmer();
   await tick();
-  const runTimer = async (ms) => {
-    const timer = [...h.timers].find(([, value]) => value.ms === ms);
-    assert.ok(timer, `Expected ${ms}ms timer`);
-    h.timers.delete(timer[0]);
-    timer[1].fn();
-    await tick();
-  };
-  await runTimer(1500);
+  await runTimer(h, 1500);
   assert.equal(urls.length, 1);
   active.resolve(response(data([])));
   await lookup;
-  await runTimer(250);
-  await runTimer(1500);
-  await runTimer(1500);
+  await runTimer(h, 250);
+  await runTimer(h, 1500);
+  await runTimer(h, 1500);
   await crawl;
   assert.deepEqual(urls.map((url) => new URL(url).searchParams.get('q')), ['active', 'level', 'lesson', 'guru']);
 });
@@ -1566,11 +1584,11 @@ test('mutation fallback warms a newly mounted character header without waiting f
   header.textContent = '犬';
   h.document.querySelector = () => header;
   h.mutations[0].callback();
-  await tick();
+  await runTimer(h, 250);
   assert.equal(new URL(urls[0]).searchParams.get('q'), '犬');
   header.textContent = '猫';
   h.mutations[1].callback();
-  await tick();
+  await runTimer(h, 250);
   assert.equal(new URL(urls[1]).searchParams.get('q'), '猫');
 });
 

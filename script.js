@@ -739,7 +739,7 @@
                     min: 0,
                     default: state.settings.general.dataFetching.prefetchCount,
                     hover_tip:
-                      'Prefetch images and audio for the first N sentences in your selected sort order, after filtering. Defaults to 5. Requires userscript-manager permission to access the media host. Set to 0 to disable media prefetching; remaining media loads on demand.',
+                      'Prefetch images and audio for the first N sentences in your selected sort order, after filtering. Automatic question prefetch waits briefly so it does not start during rapid review transitions. Defaults to 5. Requires userscript-manager permission to access the media host. Set to 0 to disable media prefetching; remaining media loads on demand.',
                     on_change: onFetchOptionChanged,
                     path: '@general.dataFetching.prefetchCount',
                   },
@@ -1027,6 +1027,8 @@
     'translation',
   ];
   const mediaObjectUrlLimit = 100;
+  // Refreshing LRU order rewrites the Blob record, so limit it to occasional reads.
+  const mediaCacheTouchInterval = 60 * 60 * 1000;
   const mediaObjectUrls = new Map();
   const mediaRequests = new Map();
   const dirtyCacheShards = new Set();
@@ -1042,9 +1044,31 @@
     open() {
       if (!this.connection) {
         this.connection = new Promise((resolve, reject) => {
-          const request = indexedDB.open(`${script.id}.media`, 1);
-          request.onupgradeneeded = () =>
-            request.result.createObjectStore('media', { keyPath: 'url' });
+          const request = indexedDB.open(`${script.id}.media`, 2);
+          request.onupgradeneeded = () => {
+            const db = request.result;
+            const media = db.objectStoreNames.contains('media')
+              ? request.transaction.objectStore('media')
+              : db.createObjectStore('media', { keyPath: 'url' });
+            // Keys expose eviction order and size without reading Blob values.
+            const lru = media.indexNames.contains('lru')
+              ? media.index('lru')
+              : media.createIndex('lru', ['timestamp', 'size']);
+            const meta = db.objectStoreNames.contains('meta')
+              ? request.transaction.objectStore('meta')
+              : db.createObjectStore('meta');
+            let totalBytes = 0;
+            const cursorRequest = lru.openKeyCursor();
+            cursorRequest.onsuccess = () => {
+              const cursor = cursorRequest.result;
+              if (cursor) {
+                totalBytes += Number(cursor.key[1]) || 0;
+                cursor.continue();
+              } else {
+                meta.put(totalBytes, 'totalBytes');
+              }
+            };
+          };
           request.onsuccess = () => {
             const db = request.result;
             db.onversionchange = () => {
@@ -1065,14 +1089,31 @@
     async transact(mode, operation) {
       const db = await this.open();
       return new Promise((resolve, reject) => {
-        const transaction = db.transaction('media', mode);
-        const request = operation(transaction.objectStore('media'));
+        const transaction = db.transaction(['media', 'meta'], mode);
+        const request = operation(
+          transaction.objectStore('media'),
+          transaction.objectStore('meta'),
+        );
         transaction.oncomplete = () => resolve(request.result);
         transaction.onerror = transaction.onabort = () =>
           reject(transaction.error || request.error);
       });
     },
-    get(url) {
+    async get(url) {
+      const record = await this.transact('readonly', (store) =>
+        store.get(url),
+      );
+      if (
+        record &&
+        Date.now() - (Number(record.timestamp) || 0) > mediaCacheTouchInterval
+      ) {
+        void this.touch(url).catch((error) =>
+          console.warn(`${script.name}: Could not update media cache`, error),
+        );
+      }
+      return record;
+    },
+    touch(url) {
       return this.transact('readwrite', (store) => {
         const request = store.get(url);
         request.onsuccess = () => {
@@ -1083,46 +1124,64 @@
         return request;
       });
     },
-    trimToLimit(maxBytes, recordToAdd = null) {
-      return this.transact('readwrite', (store) => {
-        const request = store.openCursor();
-        const records = [];
-        request.onsuccess = () => {
-          const cursor = request.result;
-          if (cursor) {
-            records.push({
-              url: cursor.value.url,
-              size: Number(cursor.value.size ?? cursor.value.blob?.size) || 0,
-              timestamp: cursor.value.timestamp,
-            });
-            cursor.continue();
-            return;
-          }
-          const { evictedUrls, shouldStore } = getMediaCacheTrimPlan(
-            records,
-            maxBytes,
-            recordToAdd,
-          );
-          for (const url of evictedUrls) {
-            store.delete(url);
-          }
-          if (recordToAdd && shouldStore) {
-            store.put(recordToAdd);
-          }
-        };
+    evict(store, meta, totalBytes, limit, protectedUrl = null) {
+      if (totalBytes <= limit) {
+        meta.put(totalBytes, 'totalBytes');
+        return;
+      }
+      const request = store.index('lru').openKeyCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor || totalBytes <= limit) {
+          meta.put(Math.max(0, totalBytes), 'totalBytes');
+          return;
+        }
+        if (cursor.primaryKey !== protectedUrl) {
+          store.delete(cursor.primaryKey);
+          totalBytes -= Number(cursor.key[1]) || 0;
+        }
+        cursor.continue();
+      };
+    },
+    trimToLimit(maxBytes) {
+      const limit = Math.max(0, Number(maxBytes) || 0);
+      return this.transact('readwrite', (store, meta) => {
+        const request = meta.get('totalBytes');
+        request.onsuccess = () =>
+          this.evict(store, meta, Number(request.result) || 0, limit);
         return request;
       });
     },
     put(url, blob, maxBytes) {
-      return this.trimToLimit(maxBytes, {
-        url,
-        blob,
-        size: blob.size,
-        timestamp: Date.now(),
+      const limit = Math.max(0, Number(maxBytes) || 0);
+      const size = Number(blob.size) || 0;
+      if (limit <= 0 || size > limit) {
+        return Promise.resolve();
+      }
+      return this.transact('readwrite', (store, meta) => {
+        const totalRequest = meta.get('totalBytes');
+        totalRequest.onsuccess = () => {
+          const existingRequest = store.get(url);
+          existingRequest.onsuccess = () => {
+            const previousSize = Number(existingRequest.result?.size) || 0;
+            store.put({ url, blob, size, timestamp: Date.now() });
+            this.evict(
+              store,
+              meta,
+              (Number(totalRequest.result) || 0) - previousSize + size,
+              limit,
+              url,
+            );
+          };
+        };
+        return totalRequest;
       });
     },
     clear() {
-      return this.transact('readwrite', (store) => store.clear());
+      return this.transact('readwrite', (store, meta) => {
+        store.clear();
+        return meta.put(0, 'totalBytes');
+      });
     },
   };
 
@@ -1468,37 +1527,6 @@
     cacheShards.get(shard)[key] = entry;
     dirtyCacheShards.add(shard);
     scheduleSaveCachedData();
-  }
-
-  function getMediaCacheTrimPlan(records, maxBytes, recordToAdd = null) {
-    const limit = Math.max(0, Number(maxBytes) || 0);
-    const addRecord =
-      recordToAdd &&
-      limit > 0 &&
-      Number(recordToAdd.size ?? recordToAdd.blob?.size) <= limit
-        ? recordToAdd
-        : null;
-    const retainedRecords = records.filter(
-      (record) => !addRecord || record.url !== addRecord.url,
-    );
-    let totalBytes = retainedRecords.reduce(
-      (total, record) =>
-        total + (Number(record.size ?? record.blob?.size) || 0),
-      addRecord ? Number(addRecord.size ?? addRecord.blob?.size) || 0 : 0,
-    );
-    const oldestFirst = [...retainedRecords].sort(
-      (a, b) => (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0),
-    );
-    const evictedUrls = [];
-    while (totalBytes > limit && oldestFirst.length > 0) {
-      const record = oldestFirst.shift();
-      evictedUrls.push(record.url);
-      totalBytes -= Number(record.size ?? record.blob?.size) || 0;
-    }
-    return {
-      evictedUrls,
-      shouldStore: Boolean(addRecord) && totalBytes <= limit,
-    };
   }
 
   function indexLegacyCacheEntry(key, entry) {
@@ -2081,12 +2109,20 @@
       return null;
     }
     example.category = entry.category;
-    const baseUrl = `${state.immersionKit.baseContentUrl}${entry.category}/${entry.title}/media/`;
-    if (!example.image_url && example.image) {
-      example.image_url = `${baseUrl}${example.image}`;
-    }
-    if (!example.sound_url && example.sound) {
-      example.sound_url = `${baseUrl}${example.sound}`;
+    const { baseContentUrl } = state.immersionKit;
+    const legacyMediaBase =
+      'https://us-southeast-1.linodeobjects.com/immersionkit/media/';
+    const baseUrl = `${baseContentUrl}${entry.category}/${entry.title}/media/`;
+    for (const [urlKey, filenameKey] of [
+      ['image_url', 'image'],
+      ['sound_url', 'sound'],
+    ]) {
+      const url = example[urlKey];
+      if (typeof url === 'string' && url.startsWith(legacyMediaBase)) {
+        example[urlKey] = `${baseContentUrl}${url.slice(legacyMediaBase.length)}`;
+      } else if (!url && example[filenameKey]) {
+        example[urlKey] = `${baseUrl}${example[filenameKey]}`;
+      }
     }
     const directionalFormattingCharsRegex =
       /[\u202A-\u202E\u2066-\u2069\uE4C6]/g;
@@ -2116,14 +2152,20 @@
     );
   }
 
-  async function prefetchItem(keyword, itemType) {
+  async function prefetchItem(keyword, itemType, isCurrent = () => true) {
     if (!keyword || state.settings.general.dataFetching.prefetchCount === 0) {
       return;
     }
     const version = state.settings.general.advanced.immersionKitAPIVersion;
     const data = await fetchImmersionKitData(keyword, { itemType });
+    if (!isCurrent()) {
+      return;
+    }
     const ids = await getDifficultySentenceIds(keyword, data);
-    if (version !== state.settings.general.advanced.immersionKitAPIVersion) {
+    if (
+      !isCurrent() ||
+      version !== state.settings.general.advanced.immersionKitAPIVersion
+    ) {
       return;
     }
     const examples = data.examples
@@ -2140,19 +2182,28 @@
   }
 
   function installActiveItemPrefetcher() {
-    let lastKeyword = '';
+    let activeRequest, prefetchTimer;
     const prefetch = (keyword, itemType) => {
       const requestIdentity = `${itemType ?? ''}:${keyword}`;
-      if (!keyword || requestIdentity === lastKeyword) {
+      if (keyword && requestIdentity === activeRequest?.identity) {
         return;
       }
-      lastKeyword = requestIdentity;
-      void prefetchItem(keyword, itemType).catch((error) => {
-        if (lastKeyword === requestIdentity) {
-          lastKeyword = '';
-        }
-        console.warn(`${script.name}: Active item prefetch failed`, error);
-      });
+      clearTimeout(prefetchTimer);
+      activeRequest = null;
+      if (!keyword) {
+        return;
+      }
+      const request = { identity: requestIdentity };
+      activeRequest = request;
+      const isCurrent = () => activeRequest === request;
+      prefetchTimer = setTimeout(() => {
+        void prefetchItem(keyword, itemType, isCurrent).catch((error) => {
+          if (isCurrent()) {
+            activeRequest = null;
+          }
+          console.warn(`${script.name}: Active item prefetch failed`, error);
+        });
+      }, 250);
     };
     window.addEventListener(
       'willShowNextQuestion',
@@ -2178,6 +2229,8 @@
             subject.characters || subject.data?.characters,
             String(type ?? '').toLowerCase(),
           );
+        } else if (type) {
+          prefetch();
         }
       },
       true,
@@ -2201,6 +2254,8 @@
           (!isKanji || state.settings.general.appearance.showOnKanji)
         ) {
           prefetch(header.textContent.trim(), String(type ?? '').toLowerCase());
+        } else {
+          prefetch();
         }
       };
       headerObserver = new MutationObserver(read);
@@ -2212,7 +2267,10 @@
       read();
     };
     attach();
-    document.addEventListener('turbo:load', attach);
+    document.addEventListener('turbo:load', () => {
+      prefetch();
+      attach();
+    });
     // The review app can mount its header after turbo:load.
     const mountObserver = new MutationObserver(() => {
       if (currentHeader?.isConnected) {
