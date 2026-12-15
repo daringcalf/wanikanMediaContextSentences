@@ -322,6 +322,25 @@ test('v2 deduplicates active/background requests, normalizes counters, and never
   assert.equal(h.inFlightRequests.size, 0);
 });
 
+test('sentence lookups use the privileged request to bypass API CORS restrictions', async () => {
+  const requests = [];
+  const h = harness({
+    fetch: async () => { throw new Error('CORS blocked'); },
+    xmlHttpRequest: async (request) => {
+      requests.push(request);
+      return { status: 200, response: data() };
+    },
+  });
+
+  const result = await h.fetchImmersionKitData('猫');
+
+  assert.equal(result.examples.length, 1);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, 'https://apiv2.immersionkit.com/search?q=%E7%8C%AB');
+  assert.equal(requests[0].responseType, 'json');
+  assert.equal(requests[0].anonymous, true);
+});
+
 test('empty results are permanent and never retried', async () => {
   let calls = 0;
   const h = harness({ fetch: async () => { calls++; return response(data([])); } });
@@ -1622,9 +1641,13 @@ test('audio loading indicator resets on playback rejection and native media erro
   await h.renderSentences();
   const button = h.state.elements.sentences.children[0].children[1].children[0].children[0];
   const create = h.document.createElement;
+  let playbackAttempts = 0;
   h.document.createElement = (tag) => {
     const element = create(tag);
-    if (tag === 'audio') element.play = async () => { throw new Error('Playback blocked'); };
+    if (tag === 'audio') element.play = async () => {
+      playbackAttempts++;
+      throw new Error('Playback blocked');
+    };
     return element;
   };
   await button.click();
@@ -1639,5 +1662,6 @@ test('audio loading indicator resets on playback rejection and native media erro
   audio.onerror();
   assert.equal(button.textContent, '🔈');
   assert.equal(button.ariaBusy, 'false');
+  assert.equal(playbackAttempts, 2);
   assert.ok(h.warnings.length);
 });

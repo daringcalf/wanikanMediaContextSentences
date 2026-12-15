@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WaniKani Media Context Sentences
 // @description  Formerly named "Wanikani Anime Sentences 2". Adds example sentences from anime, dramas, games, literature, and news for vocabulary from https://www.immersionkit.com.
-// @version      2026-12-10
+// @version      2026-12-15
 // @author       Daring Cλlf
 // @namespace    https://greasyfork.org/en/users/982721-daringcalf
 // @match        https://www.wanikani.com/*
@@ -14,6 +14,9 @@
 // @grant        GM.xmlHttpRequest
 // @grant        unsafeWindow
 // @connect      immersionkit.s3.bhs.io.cloud.ovh.net
+// @connect      api.immersionkit.com
+// @connect      apiv2.immersionkit.com
+// @connect      us-southeast-1.linodeobjects.com
 // ==/UserScript==
 
 // noinspection CssUnusedSymbol,CssInvalidPropertyValue,CssUnresolvedCustomProperty,JSUnusedGlobalSymbols,JSNonASCIINames
@@ -26,7 +29,7 @@
       id: 'media-context-sentences',
       name: 'Media Context Sentences',
       secondarySortingKeyName: 'secondary',
-      version: '2026-12-10',
+      version: '2026-12-15',
     };
   let wkof = pageWindow.wkof ?? window.wkof;
   script.styleSheetName = `${script.id}-style`;
@@ -1753,11 +1756,31 @@
       try {
         state.immersionKit.fetchCount[url] =
           (state.immersionKit.fetchCount[url] ?? 0) + 1;
-        const response = await fetch(url);
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
+        let data;
+        if (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function') {
+          const response = await GM.xmlHttpRequest({
+            method: 'GET',
+            url,
+            responseType: 'json',
+            anonymous: true,
+            timeout: 30000,
+          });
+          if (response.status < 200 || response.status >= 300) {
+            throw new Error(`HTTP ${response.status}`);
+          }
+          data = response.response;
+          if (typeof data === 'string') {
+            data = JSON.parse(data);
+          } else if (data == null && response.responseText) {
+            data = JSON.parse(response.responseText);
+          }
+        } else {
+          const response = await fetch(url);
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+          }
+          data = await response.json();
         }
-        let data = await response.json();
         if (String(version) === '1') {
           data = data.data?.[0];
         }
@@ -2827,6 +2850,7 @@
 
   function configureAudioElement(element, example) {
     let loading = false;
+    let useNativeAudioFallback = false;
     element.addEventListener(
       'click',
       async function (e) {
@@ -2845,6 +2869,7 @@
           let source;
           if (!audioEls[element.id]) {
             source = await getMediaBlobUrl(example.sound_url);
+            useNativeAudioFallback = source !== example.sound_url;
           }
           if (!element.isConnected || base !== state.elements.base) {
             return;
@@ -2864,7 +2889,8 @@
             }),
           });
           audio.onerror = () => {
-            if (audio.src !== example.sound_url) {
+            if (useNativeAudioFallback) {
+              useNativeAudioFallback = false;
               updateAudioButton(element, 'loading');
               audio.src = example.sound_url;
               void audio.play().catch((error) => {
